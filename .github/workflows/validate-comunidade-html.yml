@@ -1,0 +1,104 @@
+name: Validar HTML e links da Comunidade
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - index.html
+      - .github/workflows/validate-comunidade-html.yml
+
+permissions:
+  contents: read
+
+jobs:
+  html-links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Validar estrutura e links editoriais
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          CALENDAR = 'https://asf.surf/calendario/'
+          CARDS = ('Canais oficiais da ASF', 'Como participar da comunidade', 'Rede de apoio')
+          DOCUMENT = [('decl', 'html'), ('start', 'html'), ('start', 'head'),
+                      ('end', 'head'), ('start', 'body'), ('start', 'main'),
+                      ('end', 'main'), ('end', 'body'), ('end', 'html')]
+
+          class Community(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.document = []
+                  self.in_main = False
+                  self.heading = None
+                  self.section = None
+                  self.anchor = None
+                  self.links = {card: [] for card in CARDS}
+
+              def handle_decl(self, decl):
+                  if decl.strip().lower() == 'doctype html':
+                      self.document.append(('decl', 'html'))
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in ('html', 'head', 'body', 'main'):
+                      self.document.append(('start', tag))
+                  if tag == 'main':
+                      self.in_main = True
+                  if not self.in_main:
+                      return
+                  if tag == 'h2':
+                      self.heading = []
+                  if tag == 'a' and self.section in self.links:
+                      if self.anchor is not None:
+                          raise ValueError('Link editorial aninhado')
+                      self.anchor = (dict(attrs).get('href'), [])
+
+              def handle_data(self, data):
+                  if self.heading is not None:
+                      self.heading.append(data)
+                  if self.anchor is not None:
+                      self.anchor[1].append(data)
+
+              def handle_endtag(self, tag):
+                  if tag in ('html', 'head', 'body', 'main'):
+                      self.document.append(('end', tag))
+                  if tag == 'main':
+                      self.in_main = False
+                  if tag == 'h2' and self.heading is not None:
+                      title = ' '.join(''.join(self.heading).split())
+                      self.section = next((card for card in CARDS if title.startswith(card)), None)
+                      self.heading = None
+                  if tag == 'a' and self.anchor is not None:
+                      href, parts = self.anchor
+                      self.links[self.section].append((href, ' '.join(''.join(parts).split())))
+                      self.anchor = None
+
+          page = Community()
+          page.feed(Path('index.html').read_text(encoding='utf-8'))
+          page.close()
+          if page.document != DOCUMENT or page.anchor is not None:
+              raise SystemExit('Estrutura do documento ou link editorial incompleto')
+          for card, links in page.links.items():
+              if any(label.casefold() in ('asf eventos', 'eventos') and href != CALENDAR
+                     for href, label in links):
+                  raise SystemExit(f'{card}: link antigo de Eventos')
+              if len([label for href, label in links if href == CALENDAR and label]) != 1:
+                  raise SystemExit(f'{card}: esperado um link rotulado para {CALENDAR}')
+          print('Estrutura e três links editoriais validados.')
+          PY
+
+      - name: Confirmar resposta do calendário público
+        run: |
+          response="$(curl --proto '=https' --silent --show-error --fail \
+            --max-time 15 --retry 2 --output /dev/null \
+            --write-out '%{http_code} %{content_type}' 'https://asf.surf/calendario/')"
+          case "$response" in
+            "200 text/html"*) printf '%s\n' "$response" ;;
+            *) printf 'Resposta inesperada do calendário: %s\n' "$response" >&2; exit 1 ;;
+          esac
